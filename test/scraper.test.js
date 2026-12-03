@@ -55,7 +55,7 @@ function render(page) {
     '<span id="viewns_dynamic:form1:textfooterTotalTotalMAQ">2</span>' +
     (page === 1 ? '<button id="next">Siguiente</button>' : '') + '</td></tr></tfoot><tbody><tr>' +
     '<td><a href="#">EXP-' + page + '</a><a href="/detalle/' + page + '"><img alt="Abre en pestaña nueva"></a>' +
-    '<div>Descripción ' + page + '</div><span>Licitación electrónica</span></td>' +
+    '<div>Título ' + page + '</div><span>Licitación electrónica</span></td>' +
     '<td>Servicios Consultoría</td><td>Publicada</td><td>35.050,00 €</td><td></td><td>Ministerio</td>' +
     '</tr></tbody></table>';
   if (page === 1) document.querySelector('#next').onclick = () => setTimeout(() => render(2), 50);
@@ -84,7 +84,7 @@ test('valida filtros, fechas reales y CPV', () => {
 test('construye el payload solicitado y valida los enlaces', () => {
   const licitacion = crearLicitacion({
     expediente: '33/2026 Abre en pestaña nueva',
-    descripcion: 'Descripción',
+    titulo: 'Título',
     enlace: 'https://example.com/detalle',
     tipoContrato: 'Servicios',
     estado: 'Evaluación',
@@ -101,7 +101,7 @@ test('construye el payload solicitado y valida los enlaces', () => {
       importeHasta: 70000
     },
     licitaciones: [{
-      expediente: '33/2026', descripcion: 'Descripción',
+      expediente: '33/2026', titulo: 'Título',
       enlace: 'https://example.com/detalle', tipoContrato: 'Servicios',
       estado: 'Evaluación', importe: 35050, presentacion: '26/11/2026',
       organoContratacion: 'Organismo'
@@ -122,7 +122,7 @@ test('navega el formulario, espera los CPV y extrae ambas páginas AJAX', async 
   assert.equal(result.paginasProcesadas, 2);
   assert.deepEqual(result.licitaciones, [1, 2].map(n => ({
     expediente: `EXP-${n}`,
-    descripcion: `Descripción ${n}`,
+    titulo: `Título ${n}`,
     enlace: `${site.url}/detalle/${n}`,
     tipoContrato: 'Servicios Consultoría',
     estado: 'Publicada',

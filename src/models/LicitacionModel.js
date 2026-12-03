@@ -21,7 +21,7 @@ function parsearImporte(value) {
 function crearLicitacion(data) {
   const result = {
     expediente: limpiarTexto(data.expediente),
-    descripcion: limpiarTexto(data.descripcion),
+    titulo: limpiarTexto(data.titulo),
     enlace: String(data.enlace ?? '').trim(),
     tipoContrato: limpiarTexto(data.tipoContrato),
     estado: limpiarTexto(data.estado),

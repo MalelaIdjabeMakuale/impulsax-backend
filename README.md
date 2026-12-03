@@ -35,7 +35,7 @@ usan `DD-MM-AAAA` y el importe usa formato español. Los enlaces de detalle se
 devuelven como URL absolutas.
 
 La respuesta contiene `total`, `filtros` (`cpv`, fechas e `importeHasta` numérico)
-y `licitaciones`. Cada licitación contiene `expediente`, `descripcion`, `enlace`,
+y `licitaciones`. Cada licitación contiene `expediente`, `titulo`, `enlace`,
 `tipoContrato`, `estado`, `importe`, `presentacion` y `organoContratacion`.
 Los datos se procesan en memoria y se envían directamente al cliente, sin base de
 datos, archivos JSON ni caché persistente.

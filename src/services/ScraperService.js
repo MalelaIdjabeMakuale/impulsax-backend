@@ -80,7 +80,7 @@ async function extraerFilas(table, numeroPagina) {
       fechaPresentacion: index('presentación', /presentacion/),
       organoContratacion: index('órgano de contratación', /organo.*contratacion/)
     };
-    const descripcionIndex = names.findIndex(value => /objeto|descripcion/.test(value));
+    const tituloIndex = names.findIndex(value => /objeto|descripcion/.test(value));
     return [...element.querySelectorAll(':scope > tbody > tr')].map((row, rowIndex) => {
       const cells = [...row.querySelectorAll(':scope > td')];
       if (cells.length !== names.length) {
@@ -101,11 +101,11 @@ async function extraerFilas(table, numeroPagina) {
       };
       const linkText = text(expedienteLink).trim();
       const cellText = text(expedienteCell).trim();
-      const descripcion = descripcionIndex >= 0 && descripcionIndex !== columns.expediente
-        ? text(cells[descripcionIndex]) : cellText.replace(linkText, '').trim();
+      const titulo = tituloIndex >= 0 && tituloIndex !== columns.expediente
+        ? text(cells[tituloIndex]) : cellText.replace(linkText, '').trim();
       return {
         expediente: linkText,
-        descripcion,
+        titulo,
         enlace: detailLink.href,
         tipoContrato: text(cells[columns.tipoContrato]),
         estado: text(cells[columns.estado]),
