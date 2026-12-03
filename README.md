@@ -42,6 +42,8 @@ datos, archivos JSON ni caché persistente.
 Un resultado sin registros devuelve un array vacío; los errores
 de validación devuelven HTTP 400, los errores del portal HTTP 502 y el vencimiento
 HTTP 504. El servicio no devuelve resultados parciales si falla la paginación.
+El scraper espera a que se complete la tabla y comprueba el total de registros
+indicado por el portal antes de devolver los resultados.
 Al completar cada consulta se muestran en la consola del servidor el número de
 expedientes obtenidos y las páginas procesadas.
 

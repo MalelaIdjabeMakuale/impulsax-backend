@@ -1,6 +1,6 @@
 'use strict';
 
-const { chromium } = require('playwright');
+const { chromium, errors } = require('playwright');
 const { crearLicitacion } = require('../models/LicitacionModel');
 
 const PORTAL_URL = 'https://contrataciondelestado.es/wps/portal/plataforma/buscadores/busqueda/';
@@ -22,12 +22,17 @@ async function inputFor(page, idSuffix, description) {
 async function paginaActual(page) {
   const actual = page.locator('[id$=":textfooterInfoNumPagMAQ"]').filter({ visible: true }).first();
   const total = page.locator('[id$=":textfooterInfoTotalPaginaMAQ"]').filter({ visible: true }).first();
+  const registros = page.locator('[id$=":textfooterTotalTotalMAQ"]').filter({ visible: true }).first();
   await actual.waitFor();
   await total.waitFor();
+  await registros.waitFor();
   const actualText = (await actual.innerText()).trim();
   const totalText = (await total.innerText()).trim();
-  if (!/^\d+$/.test(actualText) || !/^\d+$/.test(totalText)) throw new Error('Indicador de paginación inválido');
-  return { actual: Number(actualText), total: Number(totalText) };
+  const registrosText = (await registros.innerText()).trim();
+  if (!/^\d+$/.test(actualText) || !/^\d+$/.test(totalText) || !/^\d+$/.test(registrosText)) {
+    throw new Error('Indicador de paginación inválido');
+  }
+  return { actual: Number(actualText), total: Number(totalText), registros: Number(registrosText) };
 }
 
 async function tablaResultados(page) {
@@ -38,8 +43,25 @@ async function tablaResultados(page) {
   return table;
 }
 
-async function extraerFilas(table) {
-  return table.evaluate(element => {
+async function esperarFilas(page, minimo, numeroPagina, stepTimeout) {
+  try {
+    await page.waitForFunction(minimo => {
+      const table = document.querySelector('#myTablaBusquedaCustom');
+      const header = table?.querySelector('thead tr') || table?.querySelector('tr:has(th)');
+      if (!header) return false;
+      const columnCount = header.querySelectorAll('th').length;
+      const rows = [...table.querySelectorAll(':scope > tbody > tr')];
+      return rows.length >= minimo && rows.every(row =>
+        row.querySelectorAll(':scope > td').length === columnCount);
+    }, minimo, { timeout: stepTimeout });
+  } catch (error) {
+    if (!(error instanceof errors.TimeoutError)) throw error;
+    throw new Error(`La página ${numeroPagina} no completó la carga de al menos ${minimo} filas de resultados`, { cause: error });
+  }
+}
+
+async function extraerFilas(table, numeroPagina) {
+  return table.evaluate((element, numeroPagina) => {
     const normalize = value => (value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
       .toLowerCase().replace(/\s+/g, ' ').trim();
     const header = element.querySelector('thead tr') || element.querySelector('tr:has(th)');
@@ -59,9 +81,11 @@ async function extraerFilas(table) {
       organoContratacion: index('órgano de contratación', /organo.*contratacion/)
     };
     const descripcionIndex = names.findIndex(value => /objeto|descripcion/.test(value));
-    return [...element.querySelectorAll(':scope > tbody > tr')].map(row => {
+    return [...element.querySelectorAll(':scope > tbody > tr')].map((row, rowIndex) => {
       const cells = [...row.querySelectorAll(':scope > td')];
-      if (cells.length !== names.length) throw new Error('Fila de resultados con estructura inesperada');
+      if (cells.length !== names.length) {
+        throw new Error(`Fila de resultados con estructura inesperada (página ${numeroPagina}, fila ${rowIndex + 1}: ${cells.length} celdas, se esperaban ${names.length})`);
+      }
       const expedienteCell = cells[columns.expediente];
       const expedienteLink = expedienteCell.querySelector('a[href]');
       const detailLink = expedienteCell.querySelector('a[href]:not([href="#"])');
@@ -90,7 +114,7 @@ async function extraerFilas(table) {
         organoContratacion: text(cells[columns.organoContratacion])
       };
     });
-  });
+  }, numeroPagina);
 }
 
 class ScraperService {
@@ -164,11 +188,21 @@ class ScraperService {
       const table = outcome.table;
       if (await noResults.isVisible()) return { licitaciones: [], paginasProcesadas: 0 };
       let pagination = await paginaActual(page);
-      if (pagination.actual !== 1 || pagination.total < 1) throw new Error('Paginación inicial inesperada');
+      if (pagination.actual !== 1 || pagination.total < 1 || pagination.registros < 1) {
+        throw new Error('Paginación inicial inesperada');
+      }
+      const totalRegistros = pagination.registros;
       const licitaciones = [];
       let paginasProcesadas = 0;
+      let filasPorPagina;
       while (true) {
-        licitaciones.push(...(await extraerFilas(table)).map(crearLicitacion));
+        const filasEsperadas = filasPorPagina === undefined
+          ? Math.ceil(totalRegistros / pagination.total)
+          : Math.min(filasPorPagina, totalRegistros - licitaciones.length);
+        await esperarFilas(page, filasEsperadas, pagination.actual, this.stepTimeout);
+        const filas = await extraerFilas(table, pagination.actual);
+        if (filasPorPagina === undefined) filasPorPagina = filas.length;
+        licitaciones.push(...filas.map(crearLicitacion));
         paginasProcesadas++;
         if (pagination.actual === pagination.total) break;
         const next = page.getByRole('link', { name: /siguiente/i })
@@ -201,7 +235,12 @@ class ScraperService {
         }, { previous, token }, { timeout: this.stepTimeout });
         await page.evaluate(() => window.__licitacionesObserver?.disconnect());
         pagination = await paginaActual(page);
-        if (pagination.actual !== previous + 1) throw new Error('Cambio de página inesperado');
+        if (pagination.actual !== previous + 1 || pagination.registros !== totalRegistros) {
+          throw new Error('Cambio de página inesperado');
+        }
+      }
+      if (licitaciones.length !== totalRegistros) {
+        throw new Error(`El portal indica ${totalRegistros} resultados, pero se extrajeron ${licitaciones.length}`);
       }
       return { licitaciones, paginasProcesadas };
     } finally {

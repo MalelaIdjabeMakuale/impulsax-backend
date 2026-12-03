@@ -52,6 +52,7 @@ function render(page) {
     '<th>Presentación</th><th>Órgano de Contratación</th></tr></thead><tfoot><tr><td colspan="6">' +
     '<span>Página</span><span id="viewns_dynamic:form1:textfooterInfoNumPagMAQ">' + page + '</span><span>de</span>' +
     '<span id="viewns_dynamic:form1:textfooterInfoTotalPaginaMAQ">2</span>' +
+    '<span id="viewns_dynamic:form1:textfooterTotalTotalMAQ">2</span>' +
     (page === 1 ? '<button id="next">Siguiente</button>' : '') + '</td></tr></tfoot><tbody><tr>' +
     '<td><a href="#">EXP-' + page + '</a><a href="/detalle/' + page + '"><img alt="Abre en pestaña nueva"></a>' +
     '<div>Descripción ' + page + '</div><span>Licitación electrónica</span></td>' +
@@ -131,6 +132,34 @@ test('navega el formulario, espera los CPV y extrae ambas páginas AJAX', async 
   })));
 });
 
+test('espera a que se completen las filas tras cambiar de página', async t => {
+  const site = await listen((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(fixture
+      .replace('textfooterTotalTotalMAQ">2</span>', 'textfooterTotalTotalMAQ">4</span>')
+      .replace(
+        '  if (page === 1) document.querySelector',
+        `  const body = document.querySelector('#myTablaBusquedaCustom tbody');
+  const row = body.rows[0];
+  if (page === 1) body.append(row.cloneNode(true));
+  else {
+    const cells = [...row.cells].slice(1);
+    cells.forEach(cell => cell.remove());
+    setTimeout(() => {
+      cells.forEach(cell => row.append(cell));
+      setTimeout(() => body.append(row.cloneNode(true)), 300);
+    }, 300);
+  }
+  if (page === 1) document.querySelector`
+      ));
+  });
+  t.after(() => site.server.close());
+  const service = new ScraperService({ url: site.url, headless: true, stepTimeout: 5000 });
+  const result = await service.scrape(validarFiltros({}));
+  assert.equal(result.paginasProcesadas, 2);
+  assert.deepEqual(result.licitaciones.map(item => item.expediente), ['EXP-1', 'EXP-1', 'EXP-2', 'EXP-2']);
+});
+
 test('devuelve una lista vacía cuando el portal indica que no hay resultados', async t => {
   const site = await listen((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
@@ -149,6 +178,20 @@ test('no devuelve resultados parciales si falta la siguiente página', async t =
   t.after(() => site.server.close());
   const service = new ScraperService({ url: site.url, headless: true, stepTimeout: 3000 });
   await assert.rejects(service.scrape(validarFiltros({})), /Siguiente no está disponible/);
+});
+
+test('no devuelve resultados cuando una fila no termina de cargarse', async t => {
+  const site = await listen((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(fixture.replace(
+      "'<td>Servicios Consultoría</td><td>Publicada</td><td>35.050,00 €</td><td></td><td>Ministerio</td>'",
+      "(page === 2 ? '<td>Servicios Consultoría</td>' : '<td>Servicios Consultoría</td><td>Publicada</td><td>35.050,00 €</td><td></td><td>Ministerio</td>')"
+    ));
+  });
+  t.after(() => site.server.close());
+  const service = new ScraperService({ url: site.url, headless: true, stepTimeout: 1000 });
+  await assert.rejects(service.scrape(validarFiltros({})),
+    /página 2 no completó la carga de al menos 1 filas/);
 });
 
 test('la API devuelve metadatos y rechaza parámetros inválidos', async t => {
