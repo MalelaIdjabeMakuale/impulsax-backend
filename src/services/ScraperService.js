@@ -2,14 +2,27 @@
 
 const { chromium, errors } = require('playwright');
 const { crearLicitacion } = require('../models/LicitacionModel');
+const { obtenerPliegos } = require('./PlieguoService');
 
 const PORTAL_URL = 'https://contrataciondelestado.es/wps/portal/plataforma/buscadores/busqueda/';
 const STEP_TIMEOUT = 30000;
+const MAX_ANALISIS = 4;
+const ESTADOS_CERRADOS = /resuelta|adjudicada|anulada/i;
 
 function isHeadless() {
   const value = process.env.HEADLESS ?? 'false';
   if (value !== 'true' && value !== 'false') throw new Error('HEADLESS debe ser true o false');
   return value === 'true';
+}
+
+/** Resume la página recibida para diagnosticar respuestas inesperadas del portal. */
+async function describirPagina(page) {
+  const resumen = await page.evaluate(() => ({
+    titulo: document.title,
+    idioma: document.documentElement.lang,
+    texto: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+  }));
+  return `Título: "${resumen.titulo}", idioma: "${resumen.idioma}", texto: "${resumen.texto}"`;
 }
 
 async function inputFor(page, idSuffix, description) {
@@ -118,10 +131,80 @@ async function extraerFilas(table, numeroPagina) {
 }
 
 class ScraperService {
-  constructor({ url = PORTAL_URL, headless = isHeadless(), stepTimeout = STEP_TIMEOUT } = {}) {
+  /**
+   * @param {Object} [options]
+   * @param {string} [options.url]
+   * @param {boolean} [options.headless]
+   * @param {number} [options.stepTimeout]
+   * @param {import('./PliegoAiService').PliegoAiService} [options.pliegoAiService]
+   * @param {boolean} [options.analizarPliegos] - Activo si se inyecta pliegoAiService
+   * @param {typeof obtenerPliegos} [options.obtenerPliegos]
+   * @param {number} [options.maxAnalisis] - Máximo de expedientes abiertos a analizar por consulta
+   */
+  constructor({
+    url = PORTAL_URL,
+    headless = isHeadless(),
+    stepTimeout = STEP_TIMEOUT,
+    pliegoAiService,
+    analizarPliegos = Boolean(pliegoAiService),
+    obtenerPliegos: capturarPliegos = obtenerPliegos,
+    maxAnalisis = MAX_ANALISIS
+  } = {}) {
+    if (!Number.isInteger(maxAnalisis) || maxAnalisis < 1) throw new Error('maxAnalisis debe ser un entero positivo');
+    if (analizarPliegos && !pliegoAiService) throw new Error('analizarPliegos requiere pliegoAiService');
     this.url = url;
     this.headless = headless;
     this.stepTimeout = stepTimeout;
+    this.pliegoAiService = pliegoAiService;
+    this.analizarPliegos = analizarPliegos;
+    this.obtenerPliegos = capturarPliegos;
+    this.maxAnalisis = maxAnalisis;
+  }
+
+  /**
+   * Analiza los primeros `maxAnalisis` expedientes no resueltos, adjudicados ni
+   * anulados; el resto queda sin campos de análisis.
+   * Añade `cuantoPagan`, `quePiden`, `baremos`, `cierre`, `errorAnalisis` y
+   * `errorEconomico` (mismo valor) a cada licitación. Un fallo en un
+   * expediente no detiene el lote; la cancelación sí se propaga.
+   * @param {Object[]} licitaciones
+   * @param {import('playwright').Page} page
+   * @param {import('playwright').BrowserContext} context
+   * @param {AbortSignal} [signal]
+   */
+  async analizarLicitaciones(licitaciones, page, context, signal) {
+    const comprobarCancelacion = () => {
+      if (signal?.aborted) throw new Error('Consulta cancelada');
+    };
+    const pendientes = licitaciones
+      .filter(licitacion => !ESTADOS_CERRADOS.test(licitacion.estado))
+      .slice(0, this.maxAnalisis);
+    for (const licitacion of pendientes) {
+      comprobarCancelacion();
+      try {
+        await page.goto(licitacion.enlace, { waitUntil: 'domcontentloaded' });
+        const pliegos = await this.obtenerPliegos(page, context, { stepTimeout: this.stepTimeout, signal });
+        // Sin esto, no tener pliegos o no poder descargarlos parecería que no constan datos.
+        if (pliegos.length === 0) throw new Error('No se encontraron pliegos en la página de detalle');
+        if (pliegos.every(pliego => !pliego.buffer)) {
+          throw new Error(`No se pudo descargar ningún pliego: ${pliegos.map(pliego => pliego.error).join('; ')}`);
+        }
+        const { cuantoPagan, quePiden, baremos, cierre } =
+          await this.pliegoAiService.analizar(pliegos, { signal });
+        Object.assign(licitacion, {
+          cuantoPagan, quePiden, baremos, cierre, errorEconomico: null, errorAnalisis: null
+        });
+      } catch (error) {
+        comprobarCancelacion();
+        console.error(`Error analizando el expediente ${licitacion.expediente}:`, error.message);
+        // Todo a null (también baremos) para distinguir un fallo de "no consta".
+        Object.assign(licitacion, {
+          cuantoPagan: null, quePiden: null, baremos: null, cierre: null,
+          errorEconomico: error.message, errorAnalisis: error.message
+        });
+      }
+    }
+    comprobarCancelacion();
   }
 
   async scrape(filtros, { signal } = {}) {
@@ -137,7 +220,8 @@ class ScraperService {
       const platform = process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' :
         process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : 'X11; Linux x86_64';
       const userAgent = `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browser.version()} Safari/537.36`;
-      const context = await browser.newContext({ userAgent });
+      // Sin locale, Chromium pide en-US y el portal responde en inglés; los selectores esperan español.
+      const context = await browser.newContext({ userAgent, locale: 'es-ES' });
       await context.addInitScript(() => {
         Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
       });
@@ -152,8 +236,13 @@ class ScraperService {
       const cpvLabel = /código cpv/i;
       if (await page.getByLabel(cpvLabel, { exact: false }).count() === 0 &&
           await page.getByText(cpvLabel, { exact: false }).count() === 0) {
-        await page.getByRole('link', { name: /búsqueda de licitaciones/i })
-          .or(page.getByRole('button', { name: /búsqueda de licitaciones/i })).first().click();
+        // El id no cambia con el idioma en que responda el portal.
+        await page.locator('a[id$=":linkFormularioBusqueda"]')
+          .or(page.getByRole('link', { name: /búsqueda de licitaciones/i }))
+          .or(page.getByRole('button', { name: /búsqueda de licitaciones/i })).first().click()
+          .catch(async error => {
+            throw new Error(`No se encontró el acceso al formulario. ${await describirPagina(page)}`, { cause: error });
+          });
       }
       const cpvInput = page.locator('input[id$=":cpvMultiple:codigoCpv"]').filter({ visible: true });
       await cpvInput.waitFor();
@@ -242,6 +331,7 @@ class ScraperService {
       if (licitaciones.length !== totalRegistros) {
         throw new Error(`El portal indica ${totalRegistros} resultados, pero se extrajeron ${licitaciones.length}`);
       }
+      if (this.analizarPliegos) await this.analizarLicitaciones(licitaciones, page, context, signal);
       return { licitaciones, paginasProcesadas };
     } finally {
       signal?.removeEventListener('abort', cancel);

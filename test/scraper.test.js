@@ -112,13 +112,16 @@ test('construye el payload solicitado y valida los enlaces', () => {
 });
 
 test('navega el formulario, espera los CPV y extrae ambas páginas AJAX', async t => {
+  let idioma;
   const site = await listen((req, res) => {
+    idioma ??= req.headers['accept-language'];
     res.setHeader('content-type', 'text/html; charset=utf-8');
     res.end(fixture);
   });
   t.after(() => site.server.close());
   const service = new ScraperService({ url: site.url, headless: true, stepTimeout: 5000 });
   const result = await service.scrape(validarFiltros({}));
+  assert.match(idioma, /^es-ES/);
   assert.equal(result.paginasProcesadas, 2);
   assert.deepEqual(result.licitaciones, [1, 2].map(n => ({
     expediente: `EXP-${n}`,
@@ -158,6 +161,123 @@ test('espera a que se completen las filas tras cambiar de página', async t => {
   const result = await service.scrape(validarFiltros({}));
   assert.equal(result.paginasProcesadas, 2);
   assert.deepEqual(result.licitaciones.map(item => item.expediente), ['EXP-1', 'EXP-1', 'EXP-2', 'EXP-2']);
+});
+
+test('analiza los pliegos de cada detalle sin detener el lote ante un fallo individual', async t => {
+  const visitas = [];
+  const site = await listen((req, res) => {
+    if (req.url.startsWith('/detalle/')) visitas.push(req.url);
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(req.url.startsWith('/detalle/') ? '<h1>Detalle</h1>' : fixture);
+  });
+  t.after(() => site.server.close());
+  t.mock.method(console, 'error', () => {});
+  const capturas = [];
+  const cuantoPagan = {
+    importeSinIva: 35050, importeConIva: null, duracion: '12 meses', prorrogas: null, formaPago: null
+  };
+  const analisis = {
+    cuantoPagan,
+    quePiden: 'Mantenimiento de la aplicación de gestión.',
+    baremos: [{ criterio: 'Oferta económica', puntos: '60 puntos', comoSeCalcula: 'Proporcional inversa' }],
+    cierre: { fechaHoraExacta: '2026-12-15T14:00', dondeSePresenta: 'PLACSP' }
+  };
+  const controller = new AbortController();
+  const service = new ScraperService({
+    url: site.url,
+    headless: true,
+    stepTimeout: 5000,
+    async obtenerPliegos(page, context, options) {
+      assert.equal(typeof context.newPage, 'function');
+      assert.equal(options.stepTimeout, 5000);
+      assert.equal(options.signal, controller.signal);
+      capturas.push(new URL(page.url()).pathname);
+      return [{ nombre: page.url(), buffer: Buffer.from('%PDF') }];
+    },
+    pliegoAiService: {
+      async analizar(pliegos, options) {
+        assert.equal(options.signal, controller.signal);
+        if (pliegos[0].nombre.endsWith('/1')) throw new Error('Gemini no disponible');
+        return analisis;
+      }
+    }
+  });
+  const { licitaciones } = await service.scrape(validarFiltros({}), { signal: controller.signal });
+  assert.deepEqual(visitas, ['/detalle/1', '/detalle/2']);
+  assert.deepEqual(capturas, ['/detalle/1', '/detalle/2']);
+  const extraido = ({ cuantoPagan, quePiden, baremos, cierre, errorEconomico, errorAnalisis }) =>
+    ({ cuantoPagan, quePiden, baremos, cierre, errorEconomico, errorAnalisis });
+  assert.deepEqual(licitaciones.map(extraido), [
+    {
+      cuantoPagan: null, quePiden: null, baremos: null, cierre: null,
+      errorEconomico: 'Gemini no disponible', errorAnalisis: 'Gemini no disponible'
+    },
+    { ...analisis, errorEconomico: null, errorAnalisis: null }
+  ]);
+});
+
+test('marca error si ningún pliego se descarga y propaga la cancelación', async t => {
+  t.mock.method(console, 'error', () => {});
+  const page = { async goto() {} };
+  const pliegoAiService = { async analizar() { assert.fail('No debe llamar a Gemini'); } };
+  const fallido = new ScraperService({
+    headless: true,
+    pliegoAiService,
+    obtenerPliegos: async () => [{ nombre: 'PCAP', buffer: null, error: 'timeout' }]
+  });
+  const licitaciones = [{ expediente: 'EXP-1' }];
+  await fallido.analizarLicitaciones(licitaciones, page, {});
+  assert.equal(licitaciones[0].cuantoPagan, null);
+  assert.match(licitaciones[0].errorEconomico, /ningún pliego.*timeout/);
+
+  const vacio = new ScraperService({ headless: true, pliegoAiService, obtenerPliegos: async () => [] });
+  const sinPliegos = [{ expediente: 'EXP-2' }];
+  await vacio.analizarLicitaciones(sinPliegos, page, {});
+  assert.match(sinPliegos[0].errorAnalisis, /No se encontraron pliegos/);
+
+  const controller = new AbortController();
+  let capturas = 0;
+  const cancelado = new ScraperService({
+    headless: true,
+    pliegoAiService,
+    async obtenerPliegos() {
+      capturas++;
+      controller.abort();
+      throw new Error('Extracción cancelada');
+    }
+  });
+  await assert.rejects(
+    cancelado.analizarLicitaciones([{}, {}], page, {}, controller.signal),
+    /Consulta cancelada/
+  );
+  assert.equal(capturas, 1);
+});
+
+test('analiza solo los primeros expedientes abiertos', async () => {
+  const visitas = [];
+  const service = new ScraperService({
+    headless: true,
+    maxAnalisis: 2,
+    obtenerPliegos: async () => [{ nombre: 'PCAP', buffer: Buffer.from('%PDF') }],
+    pliegoAiService: { async analizar() { return {}; } }
+  });
+  const licitaciones = ['Resuelta', 'Publicada', 'Adjudicada', 'Anulada', 'Evaluación', 'Publicada']
+    .map((estado, indice) => ({ estado, enlace: String(indice) }));
+  await service.analizarLicitaciones(licitaciones, { async goto(url) { visitas.push(url); } }, {});
+  assert.deepEqual(visitas, ['1', '4']);
+  assert.equal('errorAnalisis' in licitaciones[0], false);
+  assert.equal('errorAnalisis' in licitaciones[5], false);
+});
+
+test('describe la página recibida si no encuentra el acceso al formulario', async t => {
+  const site = await listen((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end('<html lang="en"><head><title>Portal</title></head><body>Service unavailable</body></html>');
+  });
+  t.after(() => site.server.close());
+  const service = new ScraperService({ url: site.url, headless: true, stepTimeout: 1000 });
+  await assert.rejects(service.scrape(validarFiltros({})),
+    /acceso al formulario.*Portal.*"en".*Service unavailable/);
 });
 
 test('devuelve una lista vacía cuando el portal indica que no hay resultados', async t => {
