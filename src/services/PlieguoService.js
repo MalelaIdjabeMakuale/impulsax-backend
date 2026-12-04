@@ -121,6 +121,8 @@ async function capturarEnPestañaNueva(page, context, href, stepTimeout, signal)
   let popup;
   try {
     const popupPromise = context.waitForEvent('page', { timeout: stepTimeout });
+    // Si goto falla, esta promesa nunca se espera: evita un rechazo sin manejar que tumba el proceso.
+    popupPromise.catch(() => {});
     
     // Hacer clic en el enlace
     await page.goto(href, { waitUntil: 'domcontentloaded', timeout: stepTimeout });
@@ -132,7 +134,7 @@ async function capturarEnPestañaNueva(page, context, href, stepTimeout, signal)
     let responseBuffer;
     popup.once('response', (response) => {
       if (response.request().resourceType() === 'document') {
-        response.buffer().then(buf => {
+        response.body().then(buf => {
           responseBuffer = buf;
         }).catch(() => {});
       }
@@ -182,7 +184,7 @@ async function capturarEnMismaPagina(page, href, stepTimeout, signal) {
   page.on('response', (response) => {
     const contentType = response.headers()['content-type'] || '';
     if (contentType.includes('application/pdf')) {
-      response.buffer().then(buf => {
+      response.body().then(buf => {
         responseBuffer = buf;
       }).catch(() => {});
     }
@@ -220,6 +222,37 @@ async function capturarEnMismaPagina(page, href, stepTimeout, signal) {
 }
 
 /**
+ * Descarga el PDF por HTTP con las cookies del navegador, sin mover la página.
+ * @param {Page} page - Página de Playwright
+ * @param {BrowserContext} context - Contexto del navegador
+ * @param {string} href - URL del documento
+ * @param {number} stepTimeout - Timeout en ms
+ * @returns {Promise<Buffer>}
+ */
+async function capturarPorPeticion(page, context, href, stepTimeout) {
+  const response = await context.request.get(new URL(href, page.url()).href, { timeout: stepTimeout });
+  if (!response.ok()) throw new Error(`No se pudo descargar el PDF: ${response.status()}`);
+  const buffer = await response.body();
+  validarPDFBuffer(buffer);
+  return buffer;
+}
+
+/**
+ * Lee la tabla de pliegos de las licitaciones publicadas por plataformas agregadas
+ * (columnas "Tipo de Pliego" y "Enlace al Pliego").
+ * @param {Page} page
+ * @returns {Promise<{nombre: string, href: string}[]>}
+ */
+async function enlacesPlataformaAgregada(page) {
+  return page.locator('table[id*="TablaDetallePliegos"] tbody tr').evaluateAll(filas =>
+    filas.flatMap((fila, index) => {
+      const nombre = (fila.querySelector('td')?.textContent || '').trim() || `Pliego-${index}`;
+      return [...fila.querySelectorAll('td a[href]:not([href^="#"])')]
+        .map(enlace => ({ nombre, href: enlace.href }));
+    }));
+}
+
+/**
  * Captura un PDF con manejo unificado de race conditions
  * Soporta: descarga directa, pestaña nueva, navegación/visor nativo
  * @param {Page} page - Página de Playwright
@@ -240,14 +273,15 @@ async function capturarPliego(page, context, href, nombreDocumento, { stepTimeou
     throw new Error('Nombre de documento inválido');
   }
 
-  let buffer;
+  let buffer = await capturarPorPeticion(page, context, href, stepTimeout).catch(() => undefined);
 
   try {
+    // Si la petición directa no devuelve un PDF, probar con la navegación.
     // Registrar múltiples listeners simultáneamente usando Promise.race
     const estrategias = [];
 
     // 1. Intentar captura con descarga directa
-    if (page.context()) {
+    if (!buffer && page.context()) {
       estrategias.push(
         capturarDescargueDirecto(page, href, stepTimeout, signal)
           .then(buf => ({ buffer: buf, origen: 'descarga' }))
@@ -256,14 +290,14 @@ async function capturarPliego(page, context, href, nombreDocumento, { stepTimeou
     }
 
     // 2. Intentar captura en pestaña nueva
-    estrategias.push(
+    if (!buffer) estrategias.push(
       capturarEnPestañaNueva(page, context, href, stepTimeout, signal)
         .then(buf => ({ buffer: buf, origen: 'pestana' }))
         .catch(err => ({ error: err, origen: 'pestana' }))
     );
 
     // 3. Intentar captura en la misma página (navegación/visor)
-    estrategias.push(
+    if (!buffer) estrategias.push(
       capturarEnMismaPagina(page, href, stepTimeout, signal)
         .then(buf => ({ buffer: buf, origen: 'misma' }))
         .catch(err => ({ error: err, origen: 'misma' }))
@@ -315,17 +349,11 @@ async function capturarPliego(page, context, href, nombreDocumento, { stepTimeou
 }
 
 /**
- * Extrae todos los PDFs de pliegos de una página de licitación
- * @param {Page} page - Página de Playwright cargada en la licitación
- * @param {BrowserContext} context - Contexto del navegador
- * @param {Object} options - Opciones
- * @param {number} options.stepTimeout - Timeout en ms
- * @param {AbortSignal} options.signal - Signal para cancelación
- * @returns {Promise<Pliego[]>} Array de pliegos capturados
+ * Lee los enlaces de las filas "Pliego" de la tabla de documentos del portal.
+ * @param {Page} page
+ * @returns {Promise<{nombre: string, href: string}[]>}
  */
-async function obtenerPliegos(page, context, { stepTimeout = DEFAULT_STEP_TIMEOUT, signal } = {}) {
-  if (signal?.aborted) throw new Error('Extracción cancelada');
-
+async function enlacesTablaDocumentos(page) {
   // Buscar la tabla de documentos
   const tabla = await page.locator('table').filter({
     has: page.getByText(/documento|publicaci[ó]on/i)
@@ -338,7 +366,7 @@ async function obtenerPliegos(page, context, { stepTimeout = DEFAULT_STEP_TIMEOU
   }
 
   // Extraer información de pliegos (filas donde el tipo de documento es "Pliego")
-  const pliegos = await tabla.evaluate(() => {
+  return tabla.evaluate(() => {
     const filas = Array.from(document.querySelectorAll('tbody tr'));
     const result = [];
 
@@ -371,9 +399,25 @@ async function obtenerPliegos(page, context, { stepTimeout = DEFAULT_STEP_TIMEOU
 
     return result;
   });
+}
+
+/**
+ * Extrae todos los PDFs de pliegos de una página de licitación
+ * @param {Page} page - Página de Playwright cargada en la licitación
+ * @param {BrowserContext} context - Contexto del navegador
+ * @param {Object} options - Opciones
+ * @param {number} options.stepTimeout - Timeout en ms
+ * @param {AbortSignal} options.signal - Signal para cancelación
+ * @returns {Promise<Pliego[]>} Array de pliegos capturados
+ */
+async function obtenerPliegos(page, context, { stepTimeout = DEFAULT_STEP_TIMEOUT, signal } = {}) {
+  if (signal?.aborted) throw new Error('Extracción cancelada');
+
+  let pliegos = await enlacesPlataformaAgregada(page);
+  if (pliegos.length === 0) pliegos = await enlacesTablaDocumentos(page);
 
   if (pliegos.length === 0) {
-    console.warn('No se encontraron pliegos en la tabla de documentos');
+    console.warn('No se encontraron pliegos en la página de detalle');
     return [];
   }
 

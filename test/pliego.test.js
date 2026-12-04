@@ -396,3 +396,32 @@ test('ciclo completo: buscar licitación, navegar a detalle y extraer pliegos (H
     await context.close();
   }
 });
+
+test('obtenerPliegos descarga los pliegos de una plataforma agregada', async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.setContent(`<h1>PCAP</h1><p>${'Cláusulas administrativas particulares. '.repeat(10)}</p>`);
+  const pdf = await page.pdf();
+
+  const site = await listen((req, res) => {
+    if (req.url.startsWith('/descarga')) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment' });
+      return res.end(pdf);
+    }
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(`<table id="myTablaDetallePliegosPlatAgreVISUOE">
+      <thead><tr><th>Tipo de Pliego</th><th>Enlace al Pliego</th></tr></thead><tbody>
+      <tr><td>01 PPT.pdf</td><td><a href="/descarga?id=1" target="_blank">ver</a></td></tr>
+      <tr><td>02 PCAP.pdf</td><td><a href="/descarga?id=2" target="_blank">ver</a></td></tr>
+      </tbody></table>`);
+  });
+  t.after(() => site.server.close());
+  await page.goto(site.url);
+
+  const pliegos = await obtenerPliegos(page, context, { stepTimeout: 5000 });
+  assert.deepEqual(pliegos.map(p => [p.nombre, p.buffer?.equals(pdf), p.isScanned]),
+    [['01 PPT.pdf', true, false], ['02 PCAP.pdf', true, false]]);
+  assert.equal(page.url(), `${site.url}/`);
+});
